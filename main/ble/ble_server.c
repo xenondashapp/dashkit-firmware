@@ -72,8 +72,8 @@ static const ble_uuid128_t s_version_uuid = BLE_UUID128_INIT(
 );
 
 // Up to MAX_CONNS phones may hold a connection so a stale link can't lock out
-// a working phone. Only the "active" one — the last to subscribe to the CAN
-// characteristic — gets the CAN stream and may send commands.
+// a working phone. Only the "active" one gets the CAN stream and may send
+// commands: see update_active for which one that is.
 #define MAX_CONNS CONFIG_BT_NIMBLE_MAX_CONNECTIONS
 
 typedef struct {
@@ -81,15 +81,33 @@ typedef struct {
     bool     encrypted;
     bool     subscribed;
     bool     peer_was_bonded;  // peer had a stored bond at CONNECT
+    bool     in_window;        // connected while a pairing window was open: may pair even if the
+                               // window closes before the phone's owner taps Pair
     bool     ping_seen;
     bool     pending_connect;  // opened by PAIRING_COMPLETE before CONNECT
     uint32_t last_ping_s;      // seconds: 32-bit access is atomic on Xtensa
     uint32_t connected_s;
     uint32_t sub_seq;          // global order of the last subscribe, 0 = never
+    uint32_t screen_until_s;   // Xenon on screen on this phone until then (VC_CMD_XENON_SCREEN), 0 = not
+    uint32_t screen_seq;       // global order of the last "just opened", 0 = never on this link
+    int8_t   rssi;             // smoothed signal, valid once rssi_known
+    bool     rssi_known;
+    uint8_t  stronger_checks;  // checks in a row this link was MUCH_STRONGER_DB above the active one
 } conn_slot_t;
 
 static conn_slot_t s_conns[MAX_CONNS];
+static void update_pairing_policy(void);
 static uint32_t    s_sub_seq_counter = 0;
+static uint32_t    s_screen_seq_counter = 0;
+
+// Which phone gets the readings (update_active). Xenon refreshes "on screen"
+// every ~15 s; a phone in a bag never takes the readings by reconnecting, unless
+// it stays this much nearer than the phone that has them for STRONGER_CHECKS
+// link checks (the car drove off with it while the other phone stayed indoors).
+// In the car phones read -39..-63 dBm, indoors -68..-92 (17 Dec 2026 logs).
+#define SCREEN_HOLD_S     40
+#define MUCH_STRONGER_DB  20
+#define STRONGER_CHECKS   3
 static volatile uint16_t s_active_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_chr_val_handle;
 
@@ -104,9 +122,33 @@ static uint16_t s_chr_val_handle;
 #define CONN_CHECK_S         5
 static esp_timer_handle_t s_conn_check_timer = NULL;
 
+// CAN data gets buffers of its own (19 Dec 2026). Every small NimBLE allocation, the
+// reply to a phone's write included, comes from the first msys pool (12 blocks of
+// 256 B), and a CAN batch took up to 3 of them. While the radio was busy the batches
+// queued up holding all 12; NimBLE then had nothing to build a reply in and sent none
+// (ble_att_svr_tx_rsp), and iOS dropped the link 30 s later, its ATT timeout: 25-50
+// drops a day in the logs since 15 Dec, each 30 s after a write the box never
+// answered. Now a batch takes one block of this pool, and while all are queued the
+// batch is skipped: the car sends each value again many times a second.
+#if MYNEWT_VAL(BLE_CONTROLLER)
+#error "CAN notify buffers assume a host-only NimBLE (no ble_mbuf_hdr user header)"
+#endif
+#define CAN_TX_BLOCKS    4    // each also holds one msys block (the ATT header), so 8 of 12 stay free
+#define CAN_TX_LEADING   32   // room for the ATT, L2CAP and HCI headers in front
+#define CAN_TX_DATA_MAX  512  // ble_buf in main.c: no batch is longer
+#define CAN_TX_BLOCK_SZ  (sizeof(struct os_mbuf) + sizeof(struct os_mbuf_pkthdr) \
+                          + CAN_TX_LEADING + CAN_TX_DATA_MAX)
+static os_membuf_t s_can_tx_mem[OS_MEMPOOL_SIZE(CAN_TX_BLOCKS, CAN_TX_BLOCK_SZ)];
+static struct os_mempool s_can_tx_mempool;
+static struct os_mbuf_pool s_can_tx_pool;
+static bool s_can_tx_ready = false;
+static volatile uint32_t s_can_tx_skipped = 0;   // batches skipped, link busy
+static uint32_t s_can_tx_skipped_logged = 0;
+
 // Pairing mode gates the creation of NEW bonds. When false, a device that is
-// not already bonded cannot pair (its fresh bond is torn down at ENC_CHANGE,
-// and re-pair attempts by bonded peers are ignored). It is true only when no
+// not already bonded cannot pair (its fresh bond is torn down at ENC_CHANGE),
+// and a bonded peer may pair again only from a private address resolved with
+// its stored IRK (see BLE_GAP_EVENT_REPEAT_PAIRING). It is true only when no
 // bonds exist yet (first-time setup) or during a window opened on command by an
 // already-paired device.
 #define PAIRING_WINDOW_S   120
@@ -147,6 +189,18 @@ static bool peer_is_bonded(const ble_addr_t *peer_id_addr)
         }
     }
     return false;
+}
+
+// True if the peer connected on a resolvable private address that we resolved
+// to its identity with the IRK we stored when it bonded. Making such an address
+// takes that IRK, so the peer is the phone that bonded, not a copy of its
+// identity address. Unresolved, the over-the-air and identity addresses match.
+static bool came_in_on_resolved_rpa(const struct ble_gap_conn_desc *desc)
+{
+    const ble_addr_t *ota = &desc->peer_ota_addr;
+    return ota->type == BLE_ADDR_RANDOM
+        && (ota->val[5] & 0xc0) == 0x40
+        && ble_addr_cmp(ota, &desc->peer_id_addr) != 0;
 }
 
 // Key-store overflow policy. Outside pairing mode a new bond is rejected at
@@ -206,11 +260,17 @@ static void slot_open(conn_slot_t *slot, uint16_t handle)
     slot->subscribed = false;
     slot->peer_was_bonded = ble_gap_conn_find(handle, &desc) == 0
                          && peer_is_bonded(&desc.peer_id_addr);
+    slot->in_window = s_pairing_mode;
     slot->ping_seen = false;
     slot->pending_connect = false;
     slot->last_ping_s = 0;
     slot->connected_s = now_s();
     slot->sub_seq = 0;
+    slot->screen_until_s = 0;
+    slot->screen_seq = 0;
+    slot->rssi = 0;
+    slot->rssi_known = false;
+    slot->stronger_checks = 0;
 }
 
 static int conn_count(void)
@@ -224,22 +284,96 @@ static int conn_count(void)
     return n;
 }
 
-// Active = the encrypted, subscribed link that subscribed most recently.
+static bool slot_live(const conn_slot_t *s)
+{
+    return s->handle != BLE_HS_CONN_HANDLE_NONE && s->encrypted && s->subscribed;
+}
+
+static bool slot_on_screen(const conn_slot_t *s, uint32_t t)
+{
+    return s->screen_until_s != 0 && t < s->screen_until_s;
+}
+
+// Reads the link's signal into a running average (the radio's last packet).
+static void read_rssi(conn_slot_t *s)
+{
+    int8_t r;
+    if (s->handle == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_rssi(s->handle, &r) != 0 || r >= 0) {
+        return;
+    }
+    s->rssi = s->rssi_known ? (int8_t)((3 * s->rssi + r) / 4) : r;
+    s->rssi_known = true;
+}
+
+// a nearer than b: a known signal beats an unknown one; equal → the later subscriber.
+static bool nearer(const conn_slot_t *a, const conn_slot_t *b)
+{
+    if (a->rssi_known != b->rssi_known) {
+        return a->rssi_known;
+    }
+    if (a->rssi_known && a->rssi != b->rssi) {
+        return a->rssi > b->rssi;
+    }
+    return a->sub_seq > b->sub_seq;
+}
+
+// One phone at a time gets the readings (encrypted and subscribed links only):
+// 1. A phone showing Xenon beats one that isn't; between two, the one opened
+//    last (value 2), so opening Xenon takes them and reconnects don't swap them.
+// 2. Otherwise the phone that has them keeps them. Before 17 Dec 2026 the last
+//    to subscribe won, and every reconnect resubscribes: Shanti's phone in the
+//    house took the readings each time the car came home, blanking the dash
+//    beside the box for 20-30 s. Only a phone much nearer for a while takes over.
+// 3. When the phone with them goes, the nearest of the rest.
+// An install keeps its phone: the update's status goes to the active link.
 static void update_active(void)
 {
-    conn_slot_t *best = NULL;
+    uint32_t t = now_s();
+    conn_slot_t *cur = NULL, *screen_best = NULL, *near_best = NULL;
     for (int i = 0; i < MAX_CONNS; i++) {
         conn_slot_t *s = &s_conns[i];
-        if (s->handle == BLE_HS_CONN_HANDLE_NONE || !s->encrypted || !s->subscribed) {
+        if (!slot_live(s)) {
             continue;
         }
-        if (!best || s->sub_seq > best->sub_seq) {
-            best = s;
+        if (s->handle == s_active_handle) {
+            cur = s;
         }
+        if (slot_on_screen(s, t) && (!screen_best || s->screen_seq > screen_best->screen_seq
+                                     || (s->screen_seq == screen_best->screen_seq
+                                         && s->sub_seq > screen_best->sub_seq))) {
+            screen_best = s;
+        }
+        if (!near_best || nearer(s, near_best)) {
+            near_best = s;
+        }
+    }
+    conn_slot_t *best;
+    const char *why;
+    if (cur && ble_ota_is_in_progress()) {
+        best = cur;
+        why = "installing";
+    } else if (screen_best) {
+        bool keep = cur && slot_on_screen(cur, t) && cur->screen_seq >= screen_best->screen_seq;
+        best = keep ? cur : screen_best;
+        why = keep ? "Xenon on screen" : (screen_best->screen_seq ? "Xenon opened on it" : "Xenon on screen on it");
+    } else if (cur) {
+        best = cur;
+        why = "keeps them";
+        if (near_best != cur && near_best->stronger_checks >= STRONGER_CHECKS) {
+            best = near_best;
+            why = "much nearer";
+        }
+    } else {
+        best = near_best;
+        why = "nearest";
     }
     uint16_t new_active = best ? best->handle : BLE_HS_CONN_HANDLE_NONE;
     if (new_active != s_active_handle) {
-        ESP_LOGI(TAG, "Active connection: %d -> %d", s_active_handle, new_active);
+        if (best && best->rssi_known) {
+            ESP_LOGI(TAG, "Active connection: %d -> %d (%s, %d dBm)", s_active_handle, new_active, why, best->rssi);
+        } else {
+            ESP_LOGI(TAG, "Active connection: %d -> %d (%s)", s_active_handle, new_active, why);
+        }
         s_active_handle = new_active;
     }
 }
@@ -258,13 +392,11 @@ static void conn_check_cb(void *arg)
         // DISCONNECT): free the slot or a full table keeps advertising off.
         if (ble_gap_conn_find(s->handle, NULL) != 0) {
             ESP_LOGW(TAG, "Reaped stale slot %d (handle=%d)", i, s->handle);
-            bool was_active = (s->handle == s_active_handle);
+            ble_ota_on_disconnect(s->handle);
             s->handle = BLE_HS_CONN_HANDLE_NONE;
-            if (was_active) {
-                // OTA is only ever driven by the active phone.
-                ble_ota_on_disconnect();
-            }
+            s->in_window = false;
             update_active();
+            update_pairing_policy();
             if (ble_hs_synced()) {
                 start_advertising();
             }
@@ -279,7 +411,7 @@ static void conn_check_cb(void *arg)
         // App pings can lose the one-GATT-op-at-a-time race against OTA chunk
         // writes; never cull the updating phone mid-transfer. Refreshing the
         // ping clock also grants a fresh window after an aborted OTA.
-        if (s->handle == s_active_handle && ble_ota_is_in_progress()) {
+        if (ble_ota_conn_is_updating(s->handle)) {
             s->last_ping_s = t;
             continue;
         }
@@ -288,6 +420,26 @@ static void conn_check_cb(void *arg)
                      KEEPALIVE_TIMEOUT_S, s->handle);
             ble_gap_terminate(s->handle, BLE_ERR_REM_USER_CONN_TERM);
         }
+    }
+    // Signals, for which phone is near (update_active), then the choice again:
+    // an on-screen note may have lapsed, or the car left with another phone.
+    for (int i = 0; i < MAX_CONNS; i++) {
+        read_rssi(&s_conns[i]);
+    }
+    conn_slot_t *active = slot_by_handle(s_active_handle);
+    for (int i = 0; i < MAX_CONNS; i++) {
+        conn_slot_t *s = &s_conns[i];
+        bool stronger = active && s != active && slot_live(s) && s->rssi_known && active->rssi_known
+                        && s->rssi >= active->rssi + MUCH_STRONGER_DB;
+        s->stronger_checks = stronger ? (s->stronger_checks < 255 ? s->stronger_checks + 1 : 255) : 0;
+    }
+    update_active();
+
+    uint32_t skipped = s_can_tx_skipped;
+    if (skipped != s_can_tx_skipped_logged) {
+        ESP_LOGI(TAG, "Link busy: %u CAN batches skipped in %d s (msys free %d)",
+                 (unsigned)(skipped - s_can_tx_skipped_logged), CONN_CHECK_S, os_msys_num_free());
+        s_can_tx_skipped_logged = skipped;
     }
 }
 
@@ -298,6 +450,7 @@ static void pairing_timer_cb(void *arg)
     // Stay pairable only if there are still no bonds (first-time setup).
     s_pairing_mode = (bond_count() == 0);
     ESP_LOGI(TAG, "Pairing window elapsed (pairing_mode=%d)", s_pairing_mode);
+    update_pairing_policy();
 }
 
 static void open_pairing_window(void)
@@ -313,6 +466,39 @@ static void open_pairing_window(void)
     esp_timer_start_once(s_pairing_timer, (uint64_t)PAIRING_WINDOW_S * 1000000ULL);
     s_pairing_mode = true;
     ESP_LOGI(TAG, "Pairing window opened (%d s)", PAIRING_WINDOW_S);
+    update_pairing_policy();
+}
+
+// The box answers a pairing request only when it can keep the result: a window
+// is open (or there are no bonds yet), a phone that connected during a window is
+// still finishing, or a known phone that hasn't encrypted yet may be re-pairing
+// (the self-heal). Otherwise NimBLE replies "pairing not supported" (security
+// level 1), so the phone stores nothing. Before, it paired, then the box threw
+// the bond away at encryption while the phone kept its half: that phone failed
+// with "Peer removed pairing information" until it forgot DashKit in iOS
+// Settings (3 times on 17 Dec 2026). NimBLE builds its reply from these global
+// settings when the request arrives, so this is recomputed whenever a link or
+// the window changes.
+static const uint8_t s_base_sec_lvl = CONFIG_BT_NIMBLE_SM_LVL;  // 0: pair with anyone
+
+static void update_pairing_policy(void)
+{
+    if (s_base_sec_lvl != 0) {
+        return;  // a stricter configured level: leave it alone
+    }
+    bool allow = s_pairing_mode;
+    for (int i = 0; i < MAX_CONNS && !allow; i++) {
+        const conn_slot_t *s = &s_conns[i];
+        if (s->handle != BLE_HS_CONN_HANDLE_NONE && !s->encrypted
+            && (s->in_window || s->peer_was_bonded)) {
+            allow = true;
+        }
+    }
+    uint8_t lvl = allow ? 0 : 1;
+    if (ble_hs_cfg.sm_sec_lvl != lvl) {
+        ble_hs_cfg.sm_sec_lvl = lvl;
+        ESP_LOGI(TAG, "Pairing requests %s", allow ? "answered" : "refused (no window open)");
+    }
 }
 
 static void close_pairing_window(void)
@@ -321,6 +507,11 @@ static void close_pairing_window(void)
         esp_timer_stop(s_pairing_timer);
     }
     s_pairing_mode = (bond_count() == 0);
+    // One new phone per window: once it has paired, no other link that came in during the window may.
+    for (int i = 0; i < MAX_CONNS; i++) {
+        s_conns[i].in_window = false;
+    }
+    update_pairing_policy();
 }
 
 static int gap_event_handler(struct ble_gap_event *event, void *arg)
@@ -353,6 +544,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "Connected (handle=%d, peer_bonded=%d, enc=%d, sub=%d, bonds=%d, conns=%d/%d)",
                  slot->handle, slot->peer_was_bonded, slot->encrypted,
                  slot->subscribed, bond_count(), conn_count(), MAX_CONNS);
+        update_pairing_policy();
         ble_att_set_preferred_mtu(512);
         // Let the phone initiate MTU exchange so it can sequence discovery.
         // ble_gattc_exchange_mtu(slot->handle, NULL, NULL);
@@ -364,19 +556,18 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT: {
         ESP_LOGI(TAG, "Disconnected (handle=%d, reason=0x%x)",
                  event->disconnect.conn.conn_handle, event->disconnect.reason);
+        // An update stops only if the link sending it went.
+        ble_ota_on_disconnect(event->disconnect.conn.conn_handle);
         conn_slot_t *slot = slot_by_handle(event->disconnect.conn.conn_handle);
         if (slot) {
-            bool was_active = (slot->handle == s_active_handle);
             slot->handle = BLE_HS_CONN_HANDLE_NONE;
             slot->encrypted = false;
             slot->subscribed = false;
             slot->peer_was_bonded = false;
+            slot->in_window = false;
             slot->ping_seen = false;
-            if (was_active) {
-                // OTA is only ever driven by the active phone.
-                ble_ota_on_disconnect();
-            }
             update_active();
+            update_pairing_policy();
             if (conn_count() == 0) {
                 // Reset the CAN filter to its default (the used_messages.txt ids) for the next client.
                 can_filter_set(NULL, 0);
@@ -436,6 +627,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         slot->pending_connect = true;
         ESP_LOGI(TAG, "Slot opened before CONNECT (handle=%d, peer_bonded=%d)",
                  ch, slot->peer_was_bonded);
+        update_pairing_policy();
         break;
     }
 
@@ -458,8 +650,12 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         }
 
         // The peer had no stored bond when it connected, so this encryption can
-        // only come from a freshly-created bond.
-        if (!slot->peer_was_bonded && !s_pairing_mode) {
+        // only come from a freshly-created bond. A phone that connected while the
+        // window was open may still finish: iOS's Pair alert often flashes a few
+        // times before one stays, and 17 Dec 2026 a phone paired 3 s after the
+        // window closed, was thrown out, and kept its half (locked out again).
+        // The 30 s encryption timeout bounds how late that can be.
+        if (!slot->peer_was_bonded && !s_pairing_mode && !slot->in_window) {
             // Unsolicited pairing: a new device bonded while we are locked down.
             // Delete the fresh bond and drop the link before it can use the
             // encryption-protected characteristics.
@@ -473,10 +669,17 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         }
 
         slot->encrypted = true;
+        update_pairing_policy();
+        // A phone got an encrypted link with this image: it can still be paired
+        // with and updated, so a fresh OTA image stops being on trial.
+        ble_ota_confirm_running_image();
 
         if (!slot->peer_was_bonded) {
             // A new device paired during an open window: close it (one device
             // per window).
+            if (!s_pairing_mode) {
+                ESP_LOGI(TAG, "Pairing finished after the window closed, but the phone connected inside it (handle=%d): keeping it", ch);
+            }
             ESP_LOGI(TAG, "New device paired; closing pairing window");
             slot->peer_was_bonded = true;
             close_pairing_window();
@@ -494,19 +697,52 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
     }
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
-        if (!s_pairing_mode) {
-            // An already-bonded peer is trying to pair again while we are locked
-            // down. Ignore it: keep the existing bond, reject the re-pair.
-            ESP_LOGW(TAG, "Repeat pairing ignored: not in pairing mode");
+        struct ble_gap_conn_desc desc;
+        bool have_desc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0;
+        conn_slot_t *rslot = slot_by_handle(event->repeat_pairing.conn_handle);
+        if (rslot && rslot->encrypted) {
+            // This link already encrypted with the stored keys, so the phone still
+            // has them: it isn't a lost pairing. (iOS also pairs again when a write
+            // is refused for authorization.) Deleting our half here made a
+            // half-bond 17 Dec 2026: the phone dropped the new pairing and kept
+            // its old keys, which we no longer had.
+            ESP_LOGW(TAG, "Repeat pairing on a link already encrypted with the stored keys (handle=%d): ignored",
+                     event->repeat_pairing.conn_handle);
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
-        // In pairing mode: delete our stale bond and let the fresh pairing run.
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-            int drc = ble_store_util_delete_peer(&desc.peer_id_addr);
-            ESP_LOGW(TAG, "Repeat pairing: deleted stale bond (rc=%d), retrying", drc);
-        } else {
-            ESP_LOGW(TAG, "Repeat pairing: conn desc not found");
+        bool healing = !s_pairing_mode && !(rslot && rslot->in_window);
+        if (healing) {
+            // An already-bonded peer is trying to pair again while we are locked
+            // down: it lost its half of the bond, we kept ours. Ignoring that
+            // locked a phone out for good (16 Dec 2026: every link timed out on
+            // pairing, and no paired phone was left to open a window). If it came
+            // in on a private address we resolved with the IRK stored for it, it
+            // is that phone, so let it pair again. Only someone copying the
+            // phone's identity address is still ignored.
+            if (!have_desc || !came_in_on_resolved_rpa(&desc)) {
+                ESP_LOGW(TAG, "Repeat pairing ignored: not in pairing mode");
+                return BLE_GAP_REPEAT_PAIRING_IGNORE;
+            }
+            ESP_LOGW(TAG, "Repeat pairing from a bonded phone (its private address resolved): re-pairing");
+        }
+        // Delete our stale bond and let the fresh pairing run. NimBLE asks again
+        // after RETRY while the bond is still there, so retry only once it's gone.
+        if (!have_desc) {
+            ESP_LOGW(TAG, "Repeat pairing: conn desc not found; ignored");
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        int drc = ble_store_util_delete_peer(&desc.peer_id_addr);
+        if (drc != 0) {
+            ESP_LOGW(TAG, "Repeat pairing: couldn't delete the stale bond (rc=%d); ignored", drc);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        ESP_LOGW(TAG, "Repeat pairing: deleted stale bond, retrying");
+        if (healing) {
+            // Our half is gone now, so if the owner doesn't tap Pair within iOS's
+            // 30 s the phone comes back as a stranger. A window lets that late
+            // tap still pair (17 Dec 2026: it needed a window from the other
+            // phone). Opened only for a phone recognised by its stored keys.
+            open_pairing_window();
         }
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
@@ -631,7 +867,9 @@ static int gatt_filter_access(uint16_t conn_handle, uint16_t attr_handle,
     // The filter is shared by every link; only the active one may change it.
     if (conn_handle != s_active_handle) {
         ESP_LOGW(TAG, "Filter write from non-active handle %d rejected", conn_handle);
-        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        // Not "insufficient authorization": iOS answers that by pairing again on a link
+        // that is already encrypted, and 17 Dec 2026 that cost a phone its pairing.
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
 
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
@@ -690,9 +928,11 @@ static int gatt_control_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    // Format: opcode(1) + value(1..2, little-endian)
+    // Format: opcode(1) + value(1..2, little-endian). Commands whose value is
+    // ignored may come as the opcode alone: Xenon 1.0 (20) sends "let another
+    // iPhone pair" as one byte.
     uint16_t in_len = OS_MBUF_PKTLEN(ctxt->om);
-    if (in_len < 2 || in_len > 3) {
+    if (in_len < 1 || in_len > 3) {
         ESP_LOGW(TAG, "control write bad length (%u bytes)", in_len);
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
@@ -705,7 +945,12 @@ static int gatt_control_access(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     uint8_t  opcode = buf[0];
-    uint16_t value  = buf[1];
+    if (out_len == 1 && opcode != VC_CMD_ENTER_PAIRING && opcode != VC_CMD_REBOOT
+        && opcode != VC_CMD_PING) {
+        ESP_LOGW(TAG, "control write bad length (1 byte, opcode 0x%02X)", opcode);
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    uint16_t value  = out_len >= 2 ? buf[1] : 0;
     if (out_len >= 3) {
         value |= (uint16_t)buf[2] << 8;
     }
@@ -728,11 +973,33 @@ static int gatt_control_access(uint16_t conn_handle, uint16_t attr_handle,
         return 0;
     }
 
+    // Xenon on screen or not: from every phone, since it decides which phone is active.
+    if (opcode == VC_CMD_XENON_SCREEN) {
+        conn_slot_t *slot = slot_by_handle(conn_handle);
+        if (!slot || value > 2) {
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        bool was = slot_on_screen(slot, now_s());
+        slot->screen_until_s = value ? now_s() + SCREEN_HOLD_S : 0;
+        if (value == 2) {
+            slot->screen_seq = ++s_screen_seq_counter;
+        }
+        if (value == 2 || was != (value != 0)) {
+            ESP_LOGI(TAG, "Xenon %s (handle=%d)",
+                     value == 2 ? "opened" : value ? "on screen" : "off screen", conn_handle);
+        }
+        read_rssi(slot);
+        update_active();
+        return 0;
+    }
+
     // Only the active connection may drive the vehicle.
     if (conn_handle != s_active_handle) {
         ESP_LOGW(TAG, "Control write 0x%02X from non-active handle %d rejected",
                  opcode, conn_handle);
-        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        // Not "insufficient authorization": iOS answers that by pairing again on a link
+        // that is already encrypted, and 17 Dec 2026 that cost a phone its pairing.
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
 
     esp_err_t err = vehicle_control_submit(opcode, value);
@@ -814,6 +1081,7 @@ static void on_sync(void)
     // With no bonds yet we are in first-time setup: stay pairable. Once a device
     // is bonded, lock down until a paired device opens a pairing window.
     s_pairing_mode = (n_bonds == 0);
+    update_pairing_policy();
     start_advertising();
     bthome_scan_start();
     ESP_LOGI(TAG, "BLE host synced, advertising as \"%s\" (pairing_mode=%d, addr_type=%d, bonds=%d)",
@@ -838,6 +1106,18 @@ static void nimble_host_task(void *param)
 esp_err_t ble_server_init(void)
 {
     int rc;
+
+    rc = os_mempool_init(&s_can_tx_mempool, CAN_TX_BLOCKS, CAN_TX_BLOCK_SZ,
+                         s_can_tx_mem, "can_tx");
+    if (rc == 0) {
+        rc = os_mbuf_pool_init(&s_can_tx_pool, &s_can_tx_mempool, CAN_TX_BLOCK_SZ,
+                               CAN_TX_BLOCKS);
+    }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "CAN notify pool init failed: %d", rc);
+        return ESP_FAIL;
+    }
+    s_can_tx_ready = true;
 
     // Static zero-init would leave handles at 0, which is a valid conn handle.
     for (int i = 0; i < MAX_CONNS; i++) {
@@ -924,8 +1204,20 @@ esp_err_t ble_server_notify(const uint8_t *data, size_t len)
         return ESP_ERR_INVALID_STATE;
     }
 
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+    if (!s_can_tx_ready || len > CAN_TX_DATA_MAX) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    // From the CAN pool, never msys (see CAN_TX_BLOCKS): all blocks still queued
+    // means the radio is behind, and this batch is dropped rather than queued.
+    struct os_mbuf *om = os_mbuf_get_pkthdr(&s_can_tx_pool, 0);
     if (!om) {
+        s_can_tx_skipped++;
+        return ESP_ERR_NO_MEM;
+    }
+    om->om_data += CAN_TX_LEADING;
+    if (os_mbuf_append(om, data, len) != 0) {
+        os_mbuf_free_chain(om);
+        s_can_tx_skipped++;
         return ESP_ERR_NO_MEM;
     }
     int rc = ble_gatts_notify_custom(conn, s_chr_val_handle, om);

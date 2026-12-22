@@ -155,6 +155,35 @@ static void fire_action(uint8_t fingers, uint8_t action)
     }
 }
 
+// 5-finger hold: factory reset (wipe bonds + rotate address) + reboot.
+static void watch_reset_hold(uint8_t points)
+{
+    if (points >= MULTI_FINGER_MAX_FINGERS) {
+        int64_t now = esp_timer_get_time();
+        if (s_reset_hold_start_us == 0) {
+            s_reset_hold_start_us = now;
+            ESP_LOGI(TAG, "5-finger hold started: factory reset in %d s", (int)(RESET_HOLD_US / 1000000));
+        } else if (now - s_reset_hold_start_us >= RESET_HOLD_US) {
+            ESP_LOGW(TAG, "5-finger hold -> factory reset");
+            ble_server_factory_reset();
+        }
+    } else {
+        s_reset_hold_start_us = 0;
+    }
+}
+
+void multi_finger_watch_reset(const can_tagged_frame_t *frame)
+{
+    if (frame->frame.id != UI_STATUS2_ID) {
+        return;
+    }
+    double points_d;
+    if (can_get(frame->bus_id, "UI_status2", "UI_activeTouchPoints", &points_d, false) != ESP_OK) {
+        return;
+    }
+    watch_reset_hold((uint8_t)points_d);
+}
+
 // ---- Automation hooks ----
 static void multi_finger_init(automation_t *self)
 {
@@ -194,18 +223,7 @@ static void multi_finger_on_frame(automation_t *self, const can_tagged_frame_t *
         s_last_logged_points = points;
     }
 
-    // 5-finger hold: factory reset (wipe bonds + rotate address) + reboot.
-    if (points >= MULTI_FINGER_MAX_FINGERS) {
-        int64_t now = esp_timer_get_time();
-        if (s_reset_hold_start_us == 0) {
-            s_reset_hold_start_us = now;
-        } else if (now - s_reset_hold_start_us >= RESET_HOLD_US) {
-            ESP_LOGW(TAG, "5-finger hold -> factory reset");
-            ble_server_factory_reset();
-        }
-    } else {
-        s_reset_hold_start_us = 0;
-    }
+    watch_reset_hold(points);
 
     // Gesture still in progress: track the highest finger count seen.
     if (points > 0) {

@@ -56,6 +56,14 @@ typedef enum {
     // after the first ping, 60 s of silence drops the link. value is ignored.
     VC_CMD_PING = 0x45,
 
+    // --- Xenon on screen (Xenon's listen-only build) ---
+    // Not a CAN frame: handled in the BLE layer, accepted from every phone. Tells
+    // the box whether Xenon is showing on this phone, so the readings go to the
+    // phone in use rather than one reconnecting in a bag or in the house.
+    // value: 0 = off screen, 1 = on screen (refreshed every ~15 s; lapses after
+    // 40 s), 2 = just opened (takes the readings from another on-screen phone).
+    VC_CMD_XENON_SCREEN = 0xE0,
+
     // --- Keep climate on after leaving the car (UI_hvacRequest 0x2F3) ---
     // Config only (not a CAN frame): enables/disables the climate-keep
     // automation. 1=enable, 0=disable. Persisted in NVS.

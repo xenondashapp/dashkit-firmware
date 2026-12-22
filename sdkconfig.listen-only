@@ -1,1 +1,3 @@
 CONFIG_DASHKIT_LISTEN_ONLY=y
+# Xenon's fork: no Tesla BLE key client either, so the box can't enrol as a key or send vehicle commands over Bluetooth.
+# CONFIG_DASHKIT_TESLA_BLE is not set

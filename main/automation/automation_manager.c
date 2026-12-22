@@ -1,6 +1,7 @@
 #include "automation_manager.h"
 #include "automation.h"
 #include "can_manager.h"
+#include "multi_finger.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -46,7 +47,7 @@ static void tick_cb(void *arg)
 esp_err_t automation_manager_init(void)
 {
     if (CAN_LISTEN_ONLY) {
-        ESP_LOGW(TAG, "listen-only build: automations disabled");
+        ESP_LOGW(TAG, "listen-only build: automations disabled (5-finger hold reset kept)");
         return ESP_OK;
     }
 
@@ -90,7 +91,11 @@ esp_err_t automation_manager_init(void)
 
 void automation_manager_on_frame(const can_tagged_frame_t *frame)
 {
-    if (CAN_LISTEN_ONLY) return;
+    if (CAN_LISTEN_ONLY) {
+        // No automations, but keep the 5-finger hold reset: it only reads the touchscreen.
+        multi_finger_watch_reset(frame);
+        return;
+    }
     for (int a = 0; a < g_automation_count; a++) {
         automation_t *au = g_automations[a];
         if (au->on_frame) {

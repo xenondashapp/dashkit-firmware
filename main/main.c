@@ -44,20 +44,10 @@
 
 static const char *TAG = "main";
 
-// Commit the running image after it has survived a stable boot window (OTA
-// rollback: PENDING_VERIFY -> VALID, so the next reboot does not roll back).
-#define MARK_VALID_DELAY_MS  10000
-
-static void mark_app_valid_cb(void *arg)
-{
-    (void)arg;
-    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "mark app valid failed: %s", esp_err_to_name(err));
-    } else {
-        ESP_LOGI(TAG, "app confirmed valid (OTA rollback cleared)");
-    }
-}
+// A freshly updated image (OTA rollback: PENDING_VERIFY) is kept only once a
+// phone gets an encrypted link with it (ble_ota_confirm_running_image, from the
+// BLE server). An image that boots but can't pair a phone goes back to the one
+// before at the next restart, so the box can always be reached over the air.
 
 #define BLE_BATCH_MAX_FRAMES  16
 #define BLE_BATCH_TIMEOUT_MS  20
@@ -254,14 +244,14 @@ void app_main(void)
 
     ESP_LOGI(TAG, "DashKit firmware ready");
 
-    // Commit this image once it has survived the boot window (OTA rollback).
-    const esp_timer_create_args_t mv_args = {
-        .callback = mark_app_valid_cb,
-        .name = "ota_mark_valid",
-    };
-    esp_timer_handle_t mv_timer;
-    ESP_ERROR_CHECK(esp_timer_create(&mv_args, &mv_timer));
-    ESP_ERROR_CHECK(esp_timer_start_once(mv_timer, MARK_VALID_DELAY_MS * 1000ULL));
+    // On trial after an update until a phone connects (ble_ota_confirm_running_image).
+    {
+        esp_ota_img_states_t state;
+        if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK
+            && state == ESP_OTA_IMG_PENDING_VERIFY) {
+            ESP_LOGW(TAG, "New image on trial: kept once a phone connects, else the old one comes back at restart");
+        }
+    }
 
     led_set_color(LED_COLOR_GREEN);
 }

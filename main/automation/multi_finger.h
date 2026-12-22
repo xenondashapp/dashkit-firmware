@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include "can_interface.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +25,11 @@ typedef enum {
 
 #define MULTI_FINGER_MIN_FINGERS  3
 #define MULTI_FINGER_MAX_FINGERS  5
+
+// Only the 5-finger hold reset (wipe pairings, new Bluetooth address, reboot), no tap actions. Listen-only builds
+// call this in place of the automations: it reads the touchscreen and sends nothing to the car, and it is the way
+// back in when no paired phone can open a pairing window.
+void multi_finger_watch_reset(const can_tagged_frame_t *frame);
 
 #ifdef __cplusplus
 }

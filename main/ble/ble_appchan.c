@@ -77,7 +77,9 @@ static int app_cmd_access(uint16_t conn_handle, uint16_t attr_handle,
     // erase the Tesla key.
     if (conn_handle != ble_server_get_conn_handle()) {
         ESP_LOGW(TAG, "app-channel write from non-active handle %d rejected", conn_handle);
-        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        // Not "insufficient authorization": iOS answers that by pairing again on a link
+        // that is already encrypted, and 17 Dec 2026 that cost a phone its pairing.
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
 
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);

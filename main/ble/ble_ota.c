@@ -48,6 +48,11 @@ static const esp_partition_t *s_update_partition = NULL;
 static uint32_t s_fw_size = 0;
 static uint32_t s_received = 0;
 static bool s_ota_in_progress = false;
+// The link that started the update: its progress and result go to it, and only
+// it may send the image. Not "the active phone" (the latest to subscribe to the
+// CAN feed): an app may switch the feed off while it updates, and another phone
+// subscribing mid-update would take the status notifications away (17 Dec 2026).
+static uint16_t s_ota_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint32_t s_last_progress_notify = 0;
 
 // BLE handles
@@ -58,7 +63,7 @@ static uint16_t s_ota_status_val_handle;
 // ---------------------------------------------------------------------------
 static void send_status(uint8_t code, const uint8_t *payload, size_t payload_len)
 {
-    uint16_t conn = ble_server_get_conn_handle();
+    uint16_t conn = s_ota_conn != BLE_HS_CONN_HANDLE_NONE ? s_ota_conn : ble_server_get_conn_handle();
     if (conn == BLE_HS_CONN_HANDLE_NONE) return;
 
     uint8_t buf[6];
@@ -101,6 +106,7 @@ static void ota_cleanup(void)
     s_received = 0;
     s_ota_in_progress = false;
     s_last_progress_notify = 0;
+    s_ota_conn = BLE_HS_CONN_HANDLE_NONE;
 }
 
 static void reboot_timer_cb(void *arg)
@@ -113,8 +119,9 @@ static void reboot_timer_cb(void *arg)
 // OTA command handling
 // ---------------------------------------------------------------------------
 // Returns true on success, false on failure (ATT error should be returned)
-static bool handle_begin(const uint8_t *data, uint16_t len)
+static bool handle_begin(uint16_t conn_handle, const uint8_t *data, uint16_t len)
 {
+    s_ota_conn = conn_handle;
     if (len < 5) {
         ESP_LOGE(TAG, "Begin command too short");
         send_error(0x01);
@@ -124,6 +131,7 @@ static bool handle_begin(const uint8_t *data, uint16_t len)
     if (s_ota_in_progress) {
         ESP_LOGW(TAG, "OTA already in progress, aborting previous");
         ota_cleanup();
+        s_ota_conn = conn_handle;
     }
 
     s_fw_size = data[1] | (data[2] << 8) | (data[3] << 16) | (data[4] << 24);
@@ -247,7 +255,6 @@ static void handle_data(const uint8_t *data, uint16_t len)
 static int ota_ctrl_access(uint16_t conn_handle, uint16_t attr_handle,
                            struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    (void)conn_handle;
     (void)attr_handle;
     (void)arg;
 
@@ -264,11 +271,15 @@ static int ota_ctrl_access(uint16_t conn_handle, uint16_t attr_handle,
 
     switch (buf[0]) {
     case OTA_CMD_BEGIN:
-        if (!handle_begin(buf, copy_len)) {
+        if (!handle_begin(conn_handle, buf, copy_len)) {
             return BLE_ATT_ERR_UNLIKELY;
         }
         break;
     case OTA_CMD_ABORT:
+        if (s_ota_in_progress && conn_handle != s_ota_conn) {
+            ESP_LOGW(TAG, "Abort from handle %d, not the updating one (%d): ignored", conn_handle, s_ota_conn);
+            return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+        }
         handle_abort();
         break;
     default:
@@ -282,12 +293,15 @@ static int ota_ctrl_access(uint16_t conn_handle, uint16_t attr_handle,
 static int ota_data_access(uint16_t conn_handle, uint16_t attr_handle,
                            struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    (void)conn_handle;
     (void)attr_handle;
     (void)arg;
 
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
+    }
+    if (s_ota_in_progress && conn_handle != s_ota_conn) {
+        ESP_LOGW(TAG, "Image data from handle %d, not the updating one (%d): refused", conn_handle, s_ota_conn);
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
 
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
@@ -371,12 +385,36 @@ esp_err_t ble_ota_init(void)
     return ESP_OK;
 }
 
-void ble_ota_on_disconnect(void)
+void ble_ota_on_disconnect(uint16_t conn_handle)
 {
-    if (s_ota_in_progress) {
+    if (s_ota_in_progress && conn_handle == s_ota_conn) {
         ESP_LOGW(TAG, "BLE disconnected during OTA, aborting");
         ota_cleanup();
     }
+}
+
+void ble_ota_confirm_running_image(void)
+{
+    static bool s_confirmed = false;
+    if (s_confirmed) {
+        return;
+    }
+    s_confirmed = true;
+    esp_ota_img_states_t state;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    bool on_trial = esp_ota_get_state_partition(running, &state) == ESP_OK
+                 && state == ESP_OTA_IMG_PENDING_VERIFY;
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Couldn't keep the running image: %s", esp_err_to_name(err));
+    } else if (on_trial) {
+        ESP_LOGI(TAG, "A phone connected with this new image: keeping it (rollback cleared)");
+    }
+}
+
+bool ble_ota_conn_is_updating(uint16_t conn_handle)
+{
+    return s_ota_in_progress && conn_handle == s_ota_conn;
 }
 
 bool ble_ota_is_in_progress(void)
