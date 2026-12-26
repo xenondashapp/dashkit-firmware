@@ -13,6 +13,7 @@
 #include "ble_server.h"
 #include "ble_ota.h"
 #include "ble_appchan.h"
+#include "wheel_hold.h"
 #include "tesla_ble_adapter.h"
 #include "tesla_ble_client.h"
 #include "tesla_pairing.h"
@@ -101,37 +102,53 @@ static size_t build_ble_packet(const can_tagged_frame_t *frames, int count, uint
 static void can_to_ble_task(void *arg)
 {
     (void)arg;
-    static can_tagged_frame_t batch[BLE_BATCH_MAX_FRAMES];
+    // The wheel's frames the phone didn't get yet go first (wheel_hold.h).
+    static can_tagged_frame_t batch[WHEEL_HOLD_MAX + BLE_BATCH_MAX_FRAMES];
     static uint8_t ble_buf[512];
+    static wheel_hold_t held;
+    uint16_t held_for = 0;  // the phone they wait for
 
     while (true) {
-        int count = 0;
+        const int waiting = held.count;
+        memcpy(batch, held.frames, waiting * sizeof(batch[0]));
+        held.count = 0;
+        int count = waiting;
 
-        if (can_manager_receive(&batch[0], 100) == ESP_OK) {
-            count = 1;
+        if (can_manager_receive(&batch[count], 100) == ESP_OK) {
+            count++;
 
-            while (count < BLE_BATCH_MAX_FRAMES) {
+            while (count < waiting + BLE_BATCH_MAX_FRAMES) {
                 if (can_manager_receive(&batch[count], BLE_BATCH_TIMEOUT_MS) != ESP_OK) {
                     break;
                 }
                 count++;
             }
+        }
 
-            // Send over BLE if connected. NimBLE truncates a notification to
-            // ATT_MTU - 3, so split the batch into packets that fit.
-            size_t max = ble_server_notify_max();
-            if (max > sizeof(ble_buf)) {
-                max = sizeof(ble_buf);
+        // Another phone, or none: what waited was for the one before.
+        const uint16_t phone = ble_server_get_conn_handle();
+        int sent = phone == held_for ? 0 : waiting;
+        held_for = phone;
+
+        // Send over BLE if connected. NimBLE truncates a notification to
+        // ATT_MTU - 3, so split the batch into packets that fit.
+        size_t max = ble_server_notify_max();
+        if (max > sizeof(ble_buf)) {
+            max = sizeof(ble_buf);
+        }
+        while (sent < count && max > 0) {
+            size_t pkt_len = build_ble_packet(&batch[sent], count - sent, ble_buf, max);
+            if (pkt_len == 0 || ble_buf[0] == 0) {
+                break;
             }
-            int sent = 0;
-            while (sent < count && max > 0) {
-                size_t pkt_len = build_ble_packet(&batch[sent], count - sent, ble_buf, max);
-                if (pkt_len == 0 || ble_buf[0] == 0) {
-                    break;
-                }
-                ble_server_notify(ble_buf, pkt_len);
-                sent += ble_buf[0];
+            esp_err_t err = ble_server_notify(ble_buf, pkt_len);
+            if (err == ESP_ERR_NO_MEM || err == ESP_FAIL) {
+                // The radio is behind: the rest goes too, or it would overtake
+                // the wheel's frames kept here.
+                wheel_hold_keep(&held, &batch[sent], count - sent);
+                break;
             }
+            sent += ble_buf[0];
         }
     }
 }

@@ -129,7 +129,8 @@ static esp_timer_handle_t s_conn_check_timer = NULL;
 // (ble_att_svr_tx_rsp), and iOS dropped the link 30 s later, its ATT timeout: 25-50
 // drops a day in the logs since 15 Dec, each 30 s after a write the box never
 // answered. Now a batch takes one block of this pool, and while all are queued the
-// batch is skipped: the car sends each value again many times a second.
+// batch is skipped: the car sends each value again many times a second. The scroll
+// wheel's ticks it doesn't: main.c keeps those for the next batch (wheel_hold.h).
 #if MYNEWT_VAL(BLE_CONTROLLER)
 #error "CAN notify buffers assume a host-only NimBLE (no ble_mbuf_hdr user header)"
 #endif
